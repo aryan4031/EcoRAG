@@ -1,0 +1,8 @@
+.venv
+venv
+__pycache__
+*.pyc
+data
+vectorstore/index.faiss
+vectorstore/index.pkl
+.env

@@ -1,0 +1,7 @@
+fastapi
+google-genai
+numpy
+pillow
+python-dotenv
+python-multipart
+uvicorn

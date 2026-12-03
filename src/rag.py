@@ -1,9 +1,11 @@
-import os
 import base64
-from dotenv import load_dotenv
-from langchain_community.vectorstores import FAISS
-from langchain_huggingface import HuggingFaceEmbeddings
+import json
+import os
+from io import BytesIO
+from pathlib import Path
 
+import numpy as np
+from dotenv import load_dotenv
 from google import genai
 
 load_dotenv()
@@ -14,12 +16,20 @@ if not GEMINI_API_KEY:
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
+EMBEDDING_MODEL = "gemini-embedding-001"
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
 ]
+
+VECTORSTORE_DIR = Path(__file__).resolve().parent.parent / "vectorstore"
+
+with open(VECTORSTORE_DIR / "chunks.json", "r", encoding="utf-8") as f:
+    _chunks = json.load(f)
+
+_embeddings = np.load(VECTORSTORE_DIR / "embeddings.npz")["embeddings"]
 
 
 def _create_interaction(input_data):
@@ -36,124 +46,70 @@ def _create_interaction(input_data):
             raise
     raise last_error
 
-print("Loading vector database...")
 
-embeddings = HuggingFaceEmbeddings(
-    model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-)
+def _similarity_search(query: str, k: int = 6) -> list[dict]:
+    """Return the top-k most similar policy chunks using Gemini embeddings and cosine similarity."""
+    response = client.models.embed_content(model=EMBEDDING_MODEL, contents=query)
+    query_vec = np.array(response.embeddings[0].values, dtype=np.float32)
+    norm = np.linalg.norm(query_vec)
+    if norm > 0:
+        query_vec = query_vec / norm
 
-vectorstore = FAISS.load_local(
-    "vectorstore",
-    embeddings,
-    allow_dangerous_deserialization=True
-)
-
-print("Vector database loaded successfully!")
+    scores = _embeddings @ query_vec
+    top_indices = np.argsort(scores)[::-1][:k]
+    return [_chunks[int(idx)] for idx in top_indices]
 
 
-def expand_query(question):
-
+def expand_query(question: str) -> str:
+    """Expand user query with domain keywords to improve policy document retrieval."""
     q = question.lower()
-
     keywords = []
 
     if any(word in q for word in [
-        "banana",
-        "vegetable",
-        "fruit",
-        "food",
-        "peel",
-        "kitchen",
-        "leftover",
-        "food waste"
+        "banana", "vegetable", "fruit", "food",
+        "peel", "kitchen", "leftover", "food waste"
     ]):
         keywords.extend([
-            "organic waste",
-            "biodegradable waste",
-            "wet waste",
-            "source segregation",
-            "composting"
+            "organic waste", "biodegradable waste", "wet waste",
+            "source segregation", "composting"
         ])
 
     if any(word in q for word in [
-        "plastic",
-        "bottle",
-        "polythene",
-        "wrapper",
-        "packet"
+        "plastic", "bottle", "polythene", "wrapper", "packet"
     ]):
         keywords.extend([
-            "non-biodegradable waste",
-            "dry waste",
-            "recyclable waste",
-            "source segregation"
+            "non-biodegradable waste", "dry waste",
+            "recyclable waste", "source segregation"
         ])
 
     if any(word in q for word in [
-        "electronic",
-        "e-waste",
-        "ewaste",
-        "laptop",
-        "mobile",
-        "phone",
-        "smartphone",
-        "charger",
-        "computer",
-        "earphone",
-        "tablet",
-        "printer",
-        "keyboard",
-        "mouse"
+        "electronic", "e-waste", "ewaste", "laptop", "mobile",
+        "phone", "smartphone", "charger", "computer", "earphone",
+        "tablet", "printer", "keyboard", "mouse"
     ]):
         keywords.extend([
-            "e-waste",
-            "electrical and electronic equipment",
-            "consumer",
-            "collection",
-            "collection centre",
-            "producer",
-            "refurbisher",
-            "registered recycler",
-            "channelised",
-            "safe disposal"
+            "e-waste", "electrical and electronic equipment", "consumer",
+            "collection", "collection centre", "producer", "refurbisher",
+            "registered recycler", "channelised", "safe disposal"
         ])
 
     if any(word in q for word in [
-        "electronic",
-        "laptop",
-        "mobile",
-        "charger",
-        "computer",
-        "earphone"
+        "electronic", "laptop", "mobile", "charger", "computer", "earphone"
     ]):
         keywords.extend([
-            "electronic waste",
-            "e-waste",
-            "special handling",
-            "authorized recycler"
+            "electronic waste", "e-waste", "special handling", "authorized recycler"
         ])
-
-    expanded_query = question
 
     if keywords:
-        expanded_query += " " + " ".join(keywords)
+        return f"{question} {' '.join(keywords)}"
+    return question
 
-    return expanded_query
 
-def identify_waste(image):
-    
-    from io import BytesIO
-    import base64
-
+def identify_waste(image) -> str:
+    """Identify the main household waste item in a PIL Image using Gemini vision."""
     buffer = BytesIO()
-
     image.save(buffer, format="PNG")
-
-    image_bytes = buffer.getvalue()
-
-    image_base64 = base64.b64encode(
-        image_bytes
-    ).decode("utf-8")
+    image_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
 
     prompt = """
 You are a waste identification assistant.
@@ -183,60 +139,41 @@ Only return the item name.
             {
                 "type": "image",
                 "data": image_base64,
-                "mime_type": "image/png"
+                "mime_type": "image/png",
             },
             {
                 "type": "text",
-                "text": prompt
-            }
+                "text": prompt,
+            },
         ]
     )
 
     return interaction.output_text.strip()
 
-def ask_ecorag(question):
 
+def ask_ecorag(question: str) -> str:
+    """Retrieve relevant policy context and generate waste-segregation guidance."""
     search_query = expand_query(question)
 
     if any(word in question.lower() for word in [
-        "electronic",
-        "e-waste",
-        "ewaste",
-        "mobile",
-        "phone",
-        "smartphone",
-        "laptop",
-        "computer",
-        "charger",
-        "tablet",
-        "printer",
-        "keyboard",
-        "mouse",
-        "earphone"
+        "electronic", "e-waste", "ewaste", "mobile", "phone",
+        "smartphone", "laptop", "computer", "charger", "tablet",
+        "printer", "keyboard", "mouse", "earphone"
     ]):
-        results = vectorstore.similarity_search(search_query, k=12)
+        results = _similarity_search(search_query, k=12)
     else:
-        results = vectorstore.similarity_search(search_query, k=6)
+        results = _similarity_search(search_query, k=6)
 
     context_parts = []
-
     for result in results:
-
-        source = result.metadata.get(
-        "source",
-        "Unknown source"
-    )
-
-        page = result.metadata.get(
-        "page",
-        "Unknown"
-    )
-
+        metadata = result.get("metadata", {})
+        source = metadata.get("source", "Unknown source")
+        page = metadata.get("page", "Unknown")
         context_parts.append(
-        f"Source: {source}\n"
-        f"Page: {page}\n"
-        f"{result.page_content}"
-    )
+            f"Source: {source}\n"
+            f"Page: {page}\n"
+            f"{result['page_content']}"
+        )
 
     context = "\n\n".join(context_parts)
 
@@ -278,30 +215,21 @@ User question:
 """
 
     interaction = _create_interaction(prompt)
-
     return interaction.output_text
 
 
 if __name__ == "__main__":
-
     print("\nEcoRAG is ready!")
     print("Type 'exit' to stop.\n")
 
     while True:
-
         question = input("Ask EcoRAG: ")
-
         if question.lower() == "exit":
             break
-
         try:
-
             answer = ask_ecorag(question)
-
             print("\n" + "=" * 60)
             print(answer)
             print("=" * 60 + "\n")
-
         except Exception as e:
-
             print("\nError:", e)
