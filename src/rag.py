@@ -1,10 +1,12 @@
 import base64
 import json
+import math
 import os
+import re
+from collections import Counter
 from io import BytesIO
 from pathlib import Path
 
-import numpy as np
 from dotenv import load_dotenv
 from google import genai
 
@@ -16,7 +18,6 @@ if not GEMINI_API_KEY:
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-EMBEDDING_MODEL = "gemini-embedding-001"
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
@@ -29,7 +30,28 @@ VECTORSTORE_DIR = Path(__file__).resolve().parent.parent / "vectorstore"
 with open(VECTORSTORE_DIR / "chunks.json", "r", encoding="utf-8") as f:
     _chunks = json.load(f)
 
-_embeddings = np.load(VECTORSTORE_DIR / "embeddings.npz")["embeddings"]
+
+def _tokenize(text: str) -> list[str]:
+    """Lowercase alphanumeric tokenizer for BM25 retrieval."""
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+# Precompute BM25 index in memory at startup
+_doc_tokens = [_tokenize(chunk["page_content"]) for chunk in _chunks]
+_doc_freqs = [Counter(tokens) for tokens in _doc_tokens]
+_doc_lengths = [len(tokens) for tokens in _doc_tokens]
+_avg_doc_len = sum(_doc_lengths) / max(len(_doc_lengths), 1)
+
+_df: Counter[str] = Counter()
+for freqs in _doc_freqs:
+    for term in freqs:
+        _df[term] += 1
+
+_num_docs = len(_chunks)
+_idf = {
+    term: math.log(1 + (_num_docs - freq + 0.5) / (freq + 0.5))
+    for term, freq in _df.items()
+}
 
 
 def _create_interaction(input_data):
@@ -47,17 +69,27 @@ def _create_interaction(input_data):
     raise last_error
 
 
-def _similarity_search(query: str, k: int = 6) -> list[dict]:
-    """Return the top-k most similar policy chunks using Gemini embeddings and cosine similarity."""
-    response = client.models.embed_content(model=EMBEDDING_MODEL, contents=query)
-    query_vec = np.array(response.embeddings[0].values, dtype=np.float32)
-    norm = np.linalg.norm(query_vec)
-    if norm > 0:
-        query_vec = query_vec / norm
+def _similarity_search(query: str, k: int = 6, k1: float = 1.5, b: float = 0.75) -> list[dict]:
+    """Return the top-k most relevant policy chunks using BM25 scoring."""
+    query_tokens = _tokenize(query)
+    if not query_tokens:
+        return _chunks[:k]
 
-    scores = _embeddings @ query_vec
-    top_indices = np.argsort(scores)[::-1][:k]
-    return [_chunks[int(idx)] for idx in top_indices]
+    scores = []
+    for idx, freqs in enumerate(_doc_freqs):
+        doc_len = _doc_lengths[idx]
+        score = 0.0
+        for term in query_tokens:
+            tf = freqs.get(term, 0)
+            if tf == 0:
+                continue
+            idf = _idf.get(term, 0.0)
+            denom = tf + k1 * (1 - b + b * (doc_len / _avg_doc_len))
+            score += idf * (tf * (k1 + 1)) / denom
+        scores.append((score, idx))
+
+    scores.sort(key=lambda item: item[0], reverse=True)
+    return [_chunks[idx] for _, idx in scores[:k]]
 
 
 def expand_query(question: str) -> str:
