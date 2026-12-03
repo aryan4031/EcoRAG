@@ -1,0 +1,6 @@
+
+.gitignore_old/
+
+venv/
+.venv/
+.env

@@ -1,0 +1,307 @@
+import os
+import base64
+from dotenv import load_dotenv
+from langchain_community.vectorstores import FAISS
+from langchain_huggingface import HuggingFaceEmbeddings
+
+from google import genai
+
+load_dotenv()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+if not GEMINI_API_KEY:
+    raise ValueError("GEMINI_API_KEY is not set.")
+
+client = genai.Client(api_key=GEMINI_API_KEY)
+
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+]
+
+
+def _create_interaction(input_data):
+    """Call Gemini interactions API with fallback across available models on 503/429."""
+    last_error = None
+    for model in GEMINI_MODELS:
+        try:
+            return client.interactions.create(model=model, input=input_data)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if any(code in msg for code in ("503", "service_unavailable", "429", "resource_exhausted")):
+                last_error = exc
+                continue
+            raise
+    raise last_error
+
+print("Loading vector database...")
+
+embeddings = HuggingFaceEmbeddings(
+    model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+)
+
+vectorstore = FAISS.load_local(
+    "vectorstore",
+    embeddings,
+    allow_dangerous_deserialization=True
+)
+
+print("Vector database loaded successfully!")
+
+
+def expand_query(question):
+
+    q = question.lower()
+
+    keywords = []
+
+    if any(word in q for word in [
+        "banana",
+        "vegetable",
+        "fruit",
+        "food",
+        "peel",
+        "kitchen",
+        "leftover",
+        "food waste"
+    ]):
+        keywords.extend([
+            "organic waste",
+            "biodegradable waste",
+            "wet waste",
+            "source segregation",
+            "composting"
+        ])
+
+    if any(word in q for word in [
+        "plastic",
+        "bottle",
+        "polythene",
+        "wrapper",
+        "packet"
+    ]):
+        keywords.extend([
+            "non-biodegradable waste",
+            "dry waste",
+            "recyclable waste",
+            "source segregation"
+        ])
+
+    if any(word in q for word in [
+        "electronic",
+        "e-waste",
+        "ewaste",
+        "laptop",
+        "mobile",
+        "phone",
+        "smartphone",
+        "charger",
+        "computer",
+        "earphone",
+        "tablet",
+        "printer",
+        "keyboard",
+        "mouse"
+    ]):
+        keywords.extend([
+            "e-waste",
+            "electrical and electronic equipment",
+            "consumer",
+            "collection",
+            "collection centre",
+            "producer",
+            "refurbisher",
+            "registered recycler",
+            "channelised",
+            "safe disposal"
+        ])
+
+    if any(word in q for word in [
+        "electronic",
+        "laptop",
+        "mobile",
+        "charger",
+        "computer",
+        "earphone"
+    ]):
+        keywords.extend([
+            "electronic waste",
+            "e-waste",
+            "special handling",
+            "authorized recycler"
+        ])
+
+    expanded_query = question
+
+    if keywords:
+        expanded_query += " " + " ".join(keywords)
+
+    return expanded_query
+
+def identify_waste(image):
+    
+    from io import BytesIO
+    import base64
+
+    buffer = BytesIO()
+
+    image.save(buffer, format="PNG")
+
+    image_bytes = buffer.getvalue()
+
+    image_base64 = base64.b64encode(
+        image_bytes
+    ).decode("utf-8")
+
+    prompt = """
+You are a waste identification assistant.
+
+Look at the provided image and identify the main household waste item.
+
+Return ONLY the item name in a short phrase.
+
+Examples:
+banana peel
+plastic water bottle
+cardboard box
+glass bottle
+used battery
+aluminium can
+food leftovers
+paper cup
+
+Do not explain anything.
+Do not classify the waste.
+Do not provide disposal instructions.
+Only return the item name.
+"""
+
+    interaction = _create_interaction(
+        [
+            {
+                "type": "image",
+                "data": image_base64,
+                "mime_type": "image/png"
+            },
+            {
+                "type": "text",
+                "text": prompt
+            }
+        ]
+    )
+
+    return interaction.output_text.strip()
+
+def ask_ecorag(question):
+
+    search_query = expand_query(question)
+
+    if any(word in question.lower() for word in [
+        "electronic",
+        "e-waste",
+        "ewaste",
+        "mobile",
+        "phone",
+        "smartphone",
+        "laptop",
+        "computer",
+        "charger",
+        "tablet",
+        "printer",
+        "keyboard",
+        "mouse",
+        "earphone"
+    ]):
+        results = vectorstore.similarity_search(search_query, k=12)
+    else:
+        results = vectorstore.similarity_search(search_query, k=6)
+
+    context_parts = []
+
+    for result in results:
+
+        source = result.metadata.get(
+        "source",
+        "Unknown source"
+    )
+
+        page = result.metadata.get(
+        "page",
+        "Unknown"
+    )
+
+        context_parts.append(
+        f"Source: {source}\n"
+        f"Page: {page}\n"
+        f"{result.page_content}"
+    )
+
+    context = "\n\n".join(context_parts)
+
+    prompt = f"""
+You are EcoRAG, an AI assistant for household waste segregation.
+
+Answer the user's question using ONLY the policy context provided below.
+
+Do not invent waste-management rules.
+
+Use the policy terminology in the context to classify common household
+items when the relationship is clear.
+
+For example, if the policy describes biodegradable or wet waste and the
+user asks about a common organic food item such as a fruit peel, you may
+classify it as biodegradable/wet waste because it clearly belongs to
+that category.
+
+If the context does not contain enough information, say:
+
+"I could not find a clear rule for this item in the available policy documents."
+
+For waste-related questions, use this format:
+
+Category:
+Why:
+Handling:
+Source:
+
+Be especially careful with hazardous waste.
+
+Policy context:
+----------------
+{context}
+----------------
+
+User question:
+{question}
+"""
+
+    interaction = _create_interaction(prompt)
+
+    return interaction.output_text
+
+
+if __name__ == "__main__":
+
+    print("\nEcoRAG is ready!")
+    print("Type 'exit' to stop.\n")
+
+    while True:
+
+        question = input("Ask EcoRAG: ")
+
+        if question.lower() == "exit":
+            break
+
+        try:
+
+            answer = ask_ecorag(question)
+
+            print("\n" + "=" * 60)
+            print(answer)
+            print("=" * 60 + "\n")
+
+        except Exception as e:
+
+            print("\nError:", e)
